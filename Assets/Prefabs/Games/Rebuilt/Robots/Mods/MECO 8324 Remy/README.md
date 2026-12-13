@@ -2,7 +2,7 @@
 
 Local MoSim Rebuilt robot mod using the supplied 8324 FBX and the supplied 2026-Rebuilt shooter calibration tables and drivetrain dimensions.
 
-## Controls (revision 1.13.0)
+## Controls (revision 1.19.0)
 
 Remy has its own driver bindings based on `2026-Rebuilt/RobotContainer.java`. Xbox names are shown; other gamepads use the corresponding face-button positions. Existing global Rebuilt binding overrides do not replace these Remy defaults.
 
@@ -15,17 +15,57 @@ Remy has its own driver bindings based on `2026-Rebuilt/RobotContainer.java`. Xb
 | Deploy and run intake | Hold Shift | Hold RT |
 | Eject | Hold I | Hold LT |
 | Deploy intake only | Semicolon | D-pad up |
-| Stow intake | Z | D-pad down |
-| Aim at hub and calculate shot | Hold K | Hold A / south |
+| Stow intake (manual priority) | Z | D-pad down |
+| Auto-aim at hub in your zone or ferry outside it | Hold K | Hold A / south |
 | Feed shooter | Hold E | Hold RB |
 | Select hub preset (30 RPS, hood 0°) | Q | X / west |
 | Select ferry preset (55 RPS, hood 17.64°) | V | Y / north |
 | Stop shooter | O | B / east |
 | Pause | Escape | Select / View |
 
-For an aimed shot, hold **A + RB** (keyboard **K + E**). For a preset shot, press **X** or **Y**, then hold **RB**. Aiming and feeding are separate, as in the real driver code. Releasing A stops the calculated shot. While RB is held, the intake runs continuously. Feeding waits for initial readiness, then stays active until release or shooter stop. The rack retracts toward 0.13 m extension at a commanded 0.10 m/s; releasing RB deploys it again. These are the supplied Java ShotIntakeSettings defaults, not live dashboard preferences. Aimed feeding initially waits for heading and hood alignment; preset feeding does not auto-aim. Driving uses MoSim’s normal camera orientation, camera flip, and sensitivity settings.
+For an aimed shot, hold **A + RB** (keyboard **K + E**). For a preset shot, press **X** or **Y**, then hold **RB**. Aiming and feeding are separate, as in the real driver code. Releasing A stops the calculated shot. While RB is held, the intake runs continuously. Feeding waits for initial readiness, then stays active until release, shooter stop, or a change of automatic target. The rack retracts toward 0.13 m extension at a commanded 0.10 m/s; releasing RB deploys it again unless manual stow is active. These are the supplied Java ShotIntakeSettings defaults, not live dashboard preferences. Aimed feeding initially waits for heading and hood alignment; preset feeding does not auto-aim. Driving uses MoSim’s normal camera orientation, camera flip, and sensitivity settings.
 
 This maps the primary driver controller. The separate copilot-only bindings from the Java project and climbing are not implemented.
+
+## Revision 1.19.0
+
+- Hold A (K) to aim at the hub inside your alliance zone. Outside it, Remy selects the nearest alliance pass target, adjusts for chassis motion and calculates wheel speed for the distance using the ferry hood angle.
+- Hold RB (E) to feed. When crossing the zone boundary or switching pass targets, feeding waits for alignment again. X and Y still select manual presets.
+
+## Revision 1.18.0
+
+- Restored the 1.16 steering implementation and configuration, reverting the 1.17 steering changes: 720 degrees/s maximum, the previous 6% deadband/response curve, and 0.1 V motor static feedforward. Existing sensitivity preferences remain intact.
+- D-pad down (keyboard Z) now takes priority over intake/deploy and automatic feeding. It commands full retraction immediately, bypassing the slow 0.10 m/s feed-target ramp, including during shooter spin-up and active feeding.
+- A tap latches manual stow. Releasing D-pad down or RB does not redeploy the intake. D-pad up or a fresh RT/LT press clears the override and returns to normal intake/feed control; an already-held trigger cannot cancel it. Stow wins if conflicting buttons are pressed together.
+- The partial-stroke fuel guide yields during manual stow so it cannot bridge the conveyor at full retraction. Manual stow also increases the rack actuator damping/force limit to 3000/1500 while preserving the normal automatic stroke settings and velocity limit. Shooting and intake roller operation continue through the normal controls.
+- Automated controller priority tests passed held-trigger, spin-up, active-feed, tap/release and redeployment cases. In a packed shooting test, the rack fully retracted with RB still held and all 67 tracked fuel launched with none remaining jammed. A packed high-angle shot also reached full retraction with no remaining jam; 57 of 61 tracked fuel were detected launching (four launches were not confirmed).
+
+## Revision 1.17.0 (steering reverted in 1.18.0)
+
+- Matched manual controller steering to the supplied Java `RobotContainer` and `DrivetrainConstants`: linear right-stick input, a 5% neutral deadband, and a 7 rad/s (401.07 degrees/s) maximum request. Removed the earlier boosted response curve and 720 degrees/s limit.
+- Send one direct rotational request through MoSim's `TurnAssist` override instead of cancelling and adding to the processed input. Camera-relative translation, keyboard turning and automatic aiming retain their normal paths.
+- Removed the simulator drive motor's 0.1 V static feedforward, following the 1678 and 2910 MoSim configurations. The copied hardware compensation added roughly 7–8 degrees/s to small turn commands in this simulator; zero static feedforward brings empty, steady-state turn rates within about 0.6% of the requested rate. Other motor gains, gearing, current limits and wheel geometry are unchanged.
+- At 100% turn sensitivity, controller tests measured 23.94 degrees/s at 6% stick, 39.91 at 10%, 199.53 at 50%, and 399.03 at full stick. Full-turn release settled below 1 degree/s in about 0.39 seconds, compared with 0.62 seconds before this revision. Tests include reversals, combined translation/turning and +/-4% neutral noise.
+- Set MoSim's **turn speed to 100%** for the real code's full configured turn rate. Lower slider settings still scale it proportionally; existing user preferences are not overwritten. This matches the supplied code's commands, not a measured physical-robot dynamics model.
+
+## Revision 1.16.0
+
+- Replaced the animated expanding panels and procedural cord skin with MoSim's native `NetSolver` and net material, using the supplied Citrus Circuits 1678 prefab as the reference. Fuel now deforms the net through soft-body collision and spring constraints; there is no fuel-count-driven roof lift.
+- The net attaches to the fixed frame at the rear and follows the sliding intake at the front. A 10-by-10 simulation grid, slack, compliance and collision radius are tuned for Remy's hopper. Fuel contacts at the existing walls and guides remain in place.
+- The loaded virtual-gamepad test collected 64 fuel, retained all 64 through driving, turning and reversing, then launched and scored all 64 with no fuel remaining. Capacity remains a physical packing result, targeting 60–70 with the intake deployed.
+- The earlier 0.14 m animated lift limit no longer describes the net: its shape comes from the native solver. 4414's Rebuilt prefab is not included in this source checkout; 1678's actual solver/material setup was inspected directly.
+
+## Revision 1.15.0
+
+- Replaced the rigid-looking net grids during gameplay with segmented cords. The empty cover drapes slightly; a full hopper rounds the cover into a curved crown and bows the side netting outward while keeping its lower edges attached.
+- A damped response to chassis acceleration adds small, settling flex. This is a procedural visual net, not a full cloth simulation. Its meshes are owned by each robot instance and released when the robot is destroyed.
+- The 1.14 fuel contacts, expansion limit, intake, and shooting controls remain in place to preserve the tested 60–70-fuel capacity. Visual cords stretch independently of the collision surfaces.
+
+## Revision 1.14.0
+
+- The retaining net expands upward as fuel fills the deployed hopper, with a maximum rise of 0.14 m. Matching side netting and fuel contacts extend with the cover so the extra space stays enclosed. The frame and intake stroke retain their original dimensions.
+- The cover stays expanded while feeding and fuel remains underneath, then returns gently as the hopper empties. Expansion is capped; it does not keep growing with additional fuel.
+- Capacity targets 60–70 fuel with the intake deployed. Automated virtual-gamepad tests collected 67 fuel, retained all 67 through driving, turning and a reverse burst, and launched all 67 with no tracked fuel remaining. Capacity depends on packing and intake position; overflow is not extra storage.
 
 ## Revision 1.13.0
 

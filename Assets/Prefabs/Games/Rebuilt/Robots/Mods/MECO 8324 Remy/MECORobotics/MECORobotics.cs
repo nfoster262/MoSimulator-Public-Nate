@@ -19,9 +19,16 @@ public class MECORobotics : RebuiltRobotBase
     [SerializeField] public Transform shooterExit;
     [SerializeField] public float intakeTravelMeters = 0.30f;
     private bool deployed;
+    private bool manualStow;
+    private ConfigurableJoint rackServo;
+    private JointDrive normalRackDrive;
     private float hoodDegrees;
     private float presetSpeed, presetHood;
     private bool wasAiming;
+    private bool wasPassing;
+    private Vector3 lastPassTarget;
+    private const float FerryHoodDegrees = 17.64f;
+    private const float ReleaseSpeedPerRps = 4f * Mathf.PI * .0254f * (1f + (48f / 54f) * (1.5f / 4f)) * .5f * .95f;
     private RebuiltAutoAimController aim;
     private ConfigurableJoint hoodServo;
     private BoxCollider indexerHold;
@@ -55,6 +62,8 @@ public class MECORobotics : RebuiltRobotBase
         hold.transform.localPosition=new Vector3(0,.26f,-.02f);
         indexerHold=hold.AddComponent<BoxCollider>();indexerHold.size=new Vector3(.60f,.15f,.008f);
         indexerHold.contactOffset=.001f;indexerHold.excludeLayers=LayerMask.GetMask("Robot","Field");
+        rackServo=intakeRack.GetComponent<ConfigurableJoint>();
+        normalRackDrive=rackServo.zDrive;
         intakeRack.SetPid(new PidConstants(10,0,0.1f,0.5f,0));
         hoodServo=hood.GetComponent<ConfigurableJoint>();
         hoodServo.angularXMotion=ConfigurableJointMotion.Limited;
@@ -82,8 +91,11 @@ public class MECORobotics : RebuiltRobotBase
     }
     private void Control()
     {
-        if(IntakeAction || RobotSpecial2 || DpadUp)deployed=true;
-        if(StowAction)deployed=false;
+        // Manual stow wins even while feed/intake are held. Keep it latched after a tap.
+        if(StowAction)manualStow=true;
+        else if(DpadUp || IntakeAction.WasTriggered() || RobotSpecial2.WasTriggered())manualStow=false;
+        if(!manualStow && (IntakeAction || RobotSpecial2 || DpadUp))deployed=true;
+        if(manualStow)deployed=false;
         if(ManualShoot.WasTriggered()){presetSpeed=30;presetHood=0;}
         if(RobotSpecial.WasTriggered()){presetSpeed=55;presetHood=17.64f;}
         if(RobotSpecial3.WasTriggered()){presetSpeed=0;presetHood=0;}
@@ -95,11 +107,31 @@ public class MECORobotics : RebuiltRobotBase
         // Use MoSim's normal camera-relative drive path, sensitivity and camera flip.
         if(aiming)
         {
-            aim.SetDefaultMap(DefaultMap.Hub);
+            bool passing = !InAllianceZone();
+            if (passing)
+            {
+                aim.SetPassMapClosest();
+                Vector3 landing = aim.GetCurrentTarget();
+                if (!wasPassing || landing != lastPassTarget) ResetFeedAlignment();
+                lastPassTarget = landing;
+                hoodDegrees = FerryHoodDegrees;
+                speed = AimFerry(landing);
+            }
+            else
+            {
+                if (wasPassing) ResetFeedAlignment();
+                aim.SetDefaultMap(DefaultMap.Hub);
+                Vector3 delta = aim.GetCurrentTarget() - shooterExit.position;
+                delta.y = 0;
+                speed = Lookup(delta.magnitude, Speeds);
+                hoodDegrees = Lookup(delta.magnitude, HoodRotations) * 360;
+            }
+            wasPassing = passing;
             aim.Aim();
-            Vector3 delta=aim.GetCurrentTarget()-shooterExit.position;delta.y=0;
-            speed=Lookup(delta.magnitude,Speeds);
-            hoodDegrees=Lookup(delta.magnitude,HoodRotations)*360;
+        }
+        else
+        {
+            wasPassing = false;
         }
         // A selects the calculated shot; RB feeds separately, matching RobotContainer.java.
         bool ready=speed>0 && (!aiming || (Mathf.Abs(aim.GetRotationError())<2f &&
@@ -108,10 +140,16 @@ public class MECORobotics : RebuiltRobotBase
         readyDuration=feedHeld && ready?readyDuration+Time.fixedDeltaTime:0;
         // VolleyFeedGate latches after initial readiness until RB is released.
         bool feed=feedHeld && speed>0 && (feeding || readyDuration>=.15f);
-        if(feedHeld || wasFeedHeld)deployed=true;
+        if(!manualStow && (feedHeld || wasFeedHeld))deployed=true;
         if(feed && !feeding)rackTargetMeters=Mathf.Clamp(intakeRack.transform.localPosition.z+intakeTravelMeters,0,intakeTravelMeters);
         // ShotIntakeSettings defaults: hold 0.13 m, retract at 0.10 m/s.
-        rackTargetMeters=feed?Mathf.MoveTowards(rackTargetMeters,.13f,.10f*Time.fixedDeltaTime):(deployed?intakeTravelMeters:0);
+        // D-pad down requests full retraction immediately, bypassing the automatic slow feed stroke.
+        rackTargetMeters=manualStow?0:feed?Mathf.MoveTowards(rackTargetMeters,.13f,.10f*Time.fixedDeltaTime):(deployed?intakeTravelMeters:0);
+        // Full manual retraction needs enough actuator effort to move a packed rack.
+        // Preserve the automatic stroke's drive and speed when the override is released.
+        var rackDrive=normalRackDrive;
+        if(manualStow){rackDrive.positionDamper=3000; rackDrive.maximumForce=1500;}
+        rackServo.zDrive=rackDrive;
         wasFeedHeld=feedHeld;
         bool eject=RobotSpecial2;
         bool collect=IntakeAction;
@@ -121,7 +159,8 @@ public class MECORobotics : RebuiltRobotBase
         // The thin bar contact sheds perched fuel, but yields as the rack feeds rigid simulated balls.
         if(crashBarDeflector)crashBarDeflector.enabled=!feed && !eject;
         // Guide the last fuel off the upper roller only after the loaded rack retracts.
-        if(frontFeedGuide)frontFeedGuide.enabled=feed && !eject && intakeRack.transform.localPosition.z<-.15f;
+        // This guide serves the automatic partial stroke; at full manual stow it would bridge the conveyor.
+        if(frontFeedGuide)frontFeedGuide.enabled=feed && !eject && !manualStow && intakeRack.transform.localPosition.z<-.15f;
         feeding=feed;shotRps=speed;indexerHold.enabled=!feed && !eject;
         // agitateAndFeed keeps the intake running steadily, including during spin-up.
         for(int i=0;i<intakeRollers.Length;i++)intakeRollers[i].SetRpm(
@@ -130,6 +169,35 @@ public class MECORobotics : RebuiltRobotBase
         for(int i=0;i<indexerRollers.Length;i++)indexerRollers[i].SetRpm((eject?-1:1)*(feed || eject?((i==0 || i==5)?600:-600):0));
         for(int i=0;i<shooterRollers.Length;i++)shooterRollers[i].SetRpm(speed*60*(i==0?1:-48f/54f));
     }
+    private void ResetFeedAlignment()
+    {
+        feeding = false;
+        readyDuration = 0;
+    }
+
+    private float AimFerry(Vector3 landing)
+    {
+        // The hood angle is measured from vertical. Solve for a floor landing
+        // using the same release height and wheel calibration as CalibrateReleasedFuel.
+        Vector3 velocity = chassis.velocity;
+        velocity.y = 0;
+        float slope = 1f / Mathf.Tan((16f + FerryHoodDegrees) * Mathf.Deg2Rad);
+        Vector3 target = landing;
+        float flightTime = 0;
+        float range = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            target = landing - velocity * flightTime;
+            Vector3 delta = target - shooterExit.position;
+            delta.y = 0;
+            range = delta.magnitude;
+            flightTime = Mathf.Sqrt(2f * (.45f + range * slope) / Physics.gravity.magnitude);
+        }
+        aim.SetCustomTarget(target);
+        float speed = range * Mathf.Sqrt(1f + slope * slope) / flightTime;
+        return Mathf.Clamp(speed / ReleaseSpeedPerRps, 25f, 55f);
+    }
+
     private void ApplyControllerSteering()
     {
         // Read only axes assigned to this robot's Rotate action, never another player's pad.
@@ -190,7 +258,7 @@ public class MECORobotics : RebuiltRobotBase
             var ball=exitContacts[i].attachedRigidbody;if(!ball)continue;
             if(released.TryGetValue(ball,out float last) && Time.time-last<1f)continue;
             if(Vector3.Dot(ball.velocity,transform.up)<1f || transform.InverseTransformPoint(ball.position).y<.56f)continue;
-            float speed=shotRps*(4f*Mathf.PI*.0254f)*(1f+(48f/54f)*(1.5f/4f))*.5f*.95f;
+            float speed=shotRps * ReleaseSpeedPerRps;
             Vector3 direction=Quaternion.AngleAxis(16f,hood.transform.right)*hood.transform.up;
             float height=Mathf.Max(0,transform.InverseTransformPoint(ball.position).y-.45f);
             Vector3 launch=direction*speed;
