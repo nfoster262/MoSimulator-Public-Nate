@@ -2,7 +2,7 @@
 
 Local MoSim Rebuilt robot mod using the supplied 8324 FBX and the supplied 2026-Rebuilt shooter calibration tables and drivetrain dimensions.
 
-## Controls (revision 1.19.0)
+## Controls (revision 1.22.0)
 
 Remy has its own driver bindings based on `2026-Rebuilt/RobotContainer.java`. Xbox names are shown; other gamepads use the corresponding face-button positions. Existing global Rebuilt binding overrides do not replace these Remy defaults.
 
@@ -26,6 +26,24 @@ Remy has its own driver bindings based on `2026-Rebuilt/RobotContainer.java`. Xb
 For an aimed shot, hold **A + RB** (keyboard **K + E**). For a preset shot, press **X** or **Y**, then hold **RB**. Aiming and feeding are separate, as in the real driver code. Releasing A stops the calculated shot. While RB is held, the intake runs continuously. Feeding waits for initial readiness, then stays active until release, shooter stop, or a change of automatic target. The rack retracts toward 0.13 m extension at a commanded 0.10 m/s; releasing RB deploys it again unless manual stow is active. These are the supplied Java ShotIntakeSettings defaults, not live dashboard preferences. Aimed feeding initially waits for heading and hood alignment; preset feeding does not auto-aim. Driving uses MoSim’s normal camera orientation, camera flip, and sensitivity settings.
 
 This maps the primary driver controller. The separate copilot-only bindings from the Java project and climbing are not implemented.
+
+## Revision 1.22.0
+
+- Hub auto-aim uses the real hood table and calculates roller speed from the release position, hood angle, gravity and hub height. Manual presets and ferry targeting are unchanged.
+- The drivetrain compensates for some of the turning force from fuel shifting in the hopper. The correction is limited to four-wheel contact and switches off while feeding.
+- During automatic feed, the rack uses the existing manual retraction force limit if it falls more than 3 cm behind its target. The commanded stroke and D-pad override are unchanged.
+
+## Revision 1.21.0
+
+- Tuned against 2910 ReBlitz, introduced in MoSim 26.5. The released 26.5.4 controller and this project's player build have matching input, swerve and wheel-force calculations.
+- Uses MoSim's native stick response, 4.2 m/s maximum drive speed, ReBlitz's tire grip and a nominal 606.8°/s rotation scale. The strongest turn requests taper progressively above 75% of the full input range to account for Remy's shorter wheel spacing. Adjusted chassis yaw inertia to match stopping and reversal behavior with Remy's wheel spacing.
+- While lined up, the left stick allows small corrections at 12% speed for hub shots and 40% for ferry shots. Manual turning uses 30% speed during those shots. Full movement returns when aiming and feeding are released.
+
+## Revision 1.20.0
+
+- Manual steering and camera-relative driving use MoSim's native stick processing, matching FiT 6800 V2. The turn speed slider scales a maximum derived from wheel spacing and the 4.6 m/s drive limit.
+- Matched 6800 V2 motor gains, acceleration and supply current limits, gearing, mechanical losses and tire grip. Remy retains its own mass and wheel positions.
+- Holding A or feeding an active preset stops translation to line up a shot. Release aim and feed to drive again. The shooter can pass under the trench with drive enabled.
 
 ## Revision 1.19.0
 

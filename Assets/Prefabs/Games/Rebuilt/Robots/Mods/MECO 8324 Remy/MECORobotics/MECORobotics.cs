@@ -40,7 +40,6 @@ public class MECORobotics : RebuiltRobotBase
     private bool wasFeedHeld;
     private Rigidbody chassis;
     private WheelCollider[] driveWheels;
-    private RobotFramework.Controllers.Drivetrain.DriveController steeringDrive;
     private readonly Collider[] exitContacts = new Collider[64];
     private readonly System.Collections.Generic.Dictionary<Rigidbody,float> released = new System.Collections.Generic.Dictionary<Rigidbody,float>();
     // Measured distance/velocity and hood tables from 2026-Rebuilt ShooterConstants.
@@ -50,8 +49,8 @@ public class MECORobotics : RebuiltRobotBase
     protected override void Init()
     {
         aim=GetComponent<RebuiltAutoAimController>();
+        fuelMask = LayerMask.GetMask("GamePiece1");
         chassis=GetComponent<Rigidbody>();driveWheels=GetComponentsInChildren<WheelCollider>();
-        steeringDrive=GetComponent<RobotFramework.Controllers.Drivetrain.DriveController>();
         intakeHold=intakeRack.transform.Find("Hopper Fuel Contacts/Intake Holding Surface")?.GetComponent<Collider>();
         intakeFloor=intakeRack.transform.Find("Hopper Fuel Contacts/Sliding floor")?.GetComponent<Collider>();
         frontFeedGuide=intakeRack.transform.Find("Front Feed Guide")?.GetComponent<Collider>();
@@ -76,6 +75,16 @@ public class MECORobotics : RebuiltRobotBase
     }
     protected override void LateInit()
     {
+        // Match ReBlitz's measured turn coast with Remy's narrower wheel spacing.
+        // Unity stores inertia in principal axes, which can be reordered by the colliders.
+        chassis.ResetInertiaTensor();
+        Vector3 inertia = chassis.inertiaTensor;
+        Vector3 up = Quaternion.Inverse(chassis.inertiaTensorRotation) * Vector3.up;
+        int yawAxis = Mathf.Abs(up.x) > Mathf.Abs(up.y) ? 0 : 1;
+        if (Mathf.Abs(up.z) > Mathf.Abs(up[yawAxis])) yawAxis = 2;
+        inertia[yawAxis] *= .85f;
+        chassis.inertiaTensor = inertia;
+
         // GenericJoint initializes its bodies without interpolation; keep all robot parts in sync.
         GetComponent<Rigidbody>().interpolation=RigidbodyInterpolation.Interpolate;
         intakeRack.GetComponent<Rigidbody>().interpolation=RigidbodyInterpolation.Interpolate;
@@ -100,7 +109,6 @@ public class MECORobotics : RebuiltRobotBase
         if(RobotSpecial.WasTriggered()){presetSpeed=55;presetHood=17.64f;}
         if(RobotSpecial3.WasTriggered()){presetSpeed=0;presetHood=0;}
         bool aiming=OuttakeAction;
-        if(!aiming)ApplyControllerSteering();
         if(wasAiming && !aiming){presetSpeed=0;presetHood=0;}
         wasAiming=aiming;
         float speed=presetSpeed;hoodDegrees=presetHood;
@@ -123,8 +131,8 @@ public class MECORobotics : RebuiltRobotBase
                 aim.SetDefaultMap(DefaultMap.Hub);
                 Vector3 delta = aim.GetCurrentTarget() - shooterExit.position;
                 delta.y = 0;
-                speed = Lookup(delta.magnitude, Speeds);
                 hoodDegrees = Lookup(delta.magnitude, HoodRotations) * 360;
+                speed = HubSpeed(aim.GetCurrentTarget(), delta.magnitude);
             }
             wasPassing = passing;
             aim.Aim();
@@ -137,6 +145,16 @@ public class MECORobotics : RebuiltRobotBase
         bool ready=speed>0 && (!aiming || (Mathf.Abs(aim.GetRotationError())<2f &&
             Mathf.Abs(Mathf.DeltaAngle(hood.transform.localEulerAngles.x,hoodDegrees))<1f));
         bool feedHeld=AutoPass;
+        // ReBlitz limits motion once lined up, with more freedom for a pass.
+        bool linedUp = aiming && Mathf.Abs(aim.GetRotationError()) <= (wasPassing ? 60f : 16f);
+        bool shooting = (linedUp || (!aiming && feedHeld && speed > 0)) && !UnderTrench(shooterExit);
+        bool ferry = aiming ? wasPassing : presetHood > 0;
+        DriveController.SetDriveMp(shooting ? (ferry ? .4f : .12f) : 1f);
+        // Remy's smaller wheel radius from center allows faster yaw near motor saturation.
+        // Match ReBlitz's measured top end without changing the native dead zone.
+        float turnRequest = Mathf.Abs(RotateAction.ReadValue<float>()) * RotationSpeedMultiplier;
+        float topEnd = Mathf.InverseLerp(.75f, 1f, turnRequest);
+        DriveController.SetTurnMp(shooting ? .3f : Mathf.Lerp(1f, .916f, topEnd));
         readyDuration=feedHeld && ready?readyDuration+Time.fixedDeltaTime:0;
         // VolleyFeedGate latches after initial readiness until RB is released.
         bool feed=feedHeld && speed>0 && (feeding || readyDuration>=.15f);
@@ -148,7 +166,10 @@ public class MECORobotics : RebuiltRobotBase
         // Full manual retraction needs enough actuator effort to move a packed rack.
         // Preserve the automatic stroke's drive and speed when the override is released.
         var rackDrive=normalRackDrive;
-        if(manualStow){rackDrive.positionDamper=3000; rackDrive.maximumForce=1500;}
+        // Packed fuel can stall the automatic stroke. Use the existing stow effort
+        // only when the rack trails its commanded position by more than 3 cm.
+        bool stalled = feed && intakeRack.transform.localPosition.z + intakeTravelMeters > rackTargetMeters + .03f;
+        if(manualStow || stalled){rackDrive.positionDamper=3000; rackDrive.maximumForce=1500;}
         rackServo.zDrive=rackDrive;
         wasFeedHeld=feedHeld;
         bool eject=RobotSpecial2;
@@ -175,6 +196,27 @@ public class MECORobotics : RebuiltRobotBase
         readyDuration = 0;
     }
 
+    private float HubSpeed(Vector3 hub, float distance)
+    {
+        // Keep the real hood map. The real speed map overshoots in MoSim's
+        // drag-free flight model. Solve for the descending crossing at hub height.
+        Vector3 origin = transform.TransformPoint(new Vector3(0, .56f, -.18f));
+        Vector3 delta = hub - origin;
+        float rise = delta.y;
+        delta.y = 0;
+        float range = delta.magnitude;
+        float angle = (16f + hoodDegrees + Mathf.DeltaAngle(0, transform.eulerAngles.x)) * Mathf.Deg2Rad;
+        float gravity = Physics.gravity.magnitude;
+        float drop = range / Mathf.Tan(angle) - rise;
+        float nominal = Lookup(distance, Speeds);
+        if (drop <= 0 || gravity < .01f) return nominal;
+        float flight = Mathf.Sqrt(2f * drop / gravity);
+        float exitSpeed = range / (flight * Mathf.Sin(angle));
+        // CalibrateReleasedFuel accounts for the climb from the wheel to release.
+        float wheelSpeed = Mathf.Sqrt(exitSpeed * exitSpeed + 2f * gravity * .11f);
+        return Mathf.Clamp(wheelSpeed / ReleaseSpeedPerRps, 25f, 55f);
+    }
+
     private float AimFerry(Vector3 landing)
     {
         // The hood angle is measured from vertical. Solve for a floor landing
@@ -198,37 +240,56 @@ public class MECORobotics : RebuiltRobotBase
         return Mathf.Clamp(speed / ReleaseSpeedPerRps, 25f, 55f);
     }
 
-    private void ApplyControllerSteering()
-    {
-        // Read only axes assigned to this robot's Rotate action, never another player's pad.
-        // The default stick-axis dead zone discards small steering corrections before the action.
-        float raw=0;
-        foreach(var control in RotateAction.controls)
-            if(control.device is UnityEngine.InputSystem.Gamepad && control is UnityEngine.InputSystem.Controls.AxisControl axis)
-            {
-                float value=axis.ReadUnprocessedValue();
-                int binding=UnityEngine.InputSystem.InputActionRebindingExtensions.GetBindingIndexForControl(RotateAction,axis);
-                if(binding>=0 && (RotateAction.bindings[binding].effectiveProcessors??"").IndexOf("invert",System.StringComparison.OrdinalIgnoreCase)<0)value=-value;
-                if(Mathf.Abs(value)>Mathf.Abs(raw))raw=value;
-            }
-        float native=RotateAction.ReadValue<float>();
-        if(RotateAction.activeControl?.device is UnityEngine.InputSystem.Keyboard && Mathf.Abs(native)>.001f)return;
-        // A continuous curve with a 6% neutral zone gives useful fine-stick response.
-        float amount=Mathf.Clamp01((Mathf.Abs(raw)-.06f)/.94f);
-        float response=Mathf.Sign(raw)*amount*(1.3f-.3f*amount);
-        float scale=steeringDrive.GetMaxOmega()*RotationSpeedMultiplier;
-        // Add only the correction to MoSim's normal turn command. Translation and auto-aim stay native.
-        steeringDrive.TurnAssist((response+native)*scale,false);
-    }
     private void ApplyMechanisms()
     {
         bool enabled=BaseGameManager.Instance && BaseGameManager.Instance.RobotState==RobotState.Enabled;
         if(!enabled){if(frontFeedGuide)frontFeedGuide.enabled=false;if(crashBarDeflector)crashBarDeflector.enabled=true;feeding=false;readyDuration=0;wasFeedHeld=false;indexerHold.enabled=true;if(intakeHold)intakeHold.enabled=true;if(intakeFloor)intakeFloor.enabled=true;Set(intakeRollers,0);Set(conveyorRollers,0);Set(indexerRollers,0);Set(shooterRollers,0);return;}
         StabilizeFlatGroundPitch();
+        CompensateFuelYaw();
         intakeRack.SetLinearTarget(rackTargetMeters/.0254f).withAxis(JointAxis.Z).useAutomaticStartingOffset();
         hoodServo.targetRotation=Quaternion.Inverse(Quaternion.Euler(Mathf.Clamp(hoodDegrees,0,17.64f),0,0));
         CalibrateReleasedFuel();
     }
+    private int fuelMask;
+    private readonly Collider[] hopperContacts = new Collider[100];
+    private System.Collections.Generic.Dictionary<Rigidbody, Vector3> previousFuelVelocity = new(96);
+    private System.Collections.Generic.Dictionary<Rigidbody, Vector3> currentFuelVelocity = new(96);
+
+    private void CompensateFuelYaw()
+    {
+        // Estimate yaw impulse transferred to moving cargo over one physics step.
+        // Only track consecutive samples inside the rack, excluding intake and launch.
+        if (driveWheels.Length != 4 || !driveWheels[0].isGrounded || !driveWheels[1].isGrounded ||
+            !driveWheels[2].isGrounded || !driveWheels[3].isGrounded || feeding)
+        {
+            previousFuelVelocity.Clear();
+            return;
+        }
+        float front = .55f + intakeRack.transform.localPosition.z;
+        int count = Physics.OverlapBoxNonAlloc(transform.TransformPoint(new Vector3(0,.46f,(front-.29f)*.5f)),
+            new Vector3(.33f,.31f,(front+.29f)*.5f), hopperContacts, transform.rotation,
+            fuelMask, QueryTriggerInteraction.Ignore);
+        float impulse = 0;
+        currentFuelVelocity.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            var ball = hopperContacts[i].attachedRigidbody;
+            if (!ball || ball.isKinematic || currentFuelVelocity.ContainsKey(ball)) continue;
+            Vector3 local = transform.InverseTransformPoint(ball.position);
+            if (local.y < .15f || local.y > .77f || Mathf.Abs(local.x) > .33f ||
+                local.z < -.29f || local.z > front || (local.z < -.06f && local.y > .49f)) continue;
+            Vector3 velocity = ball.velocity;
+            currentFuelVelocity.Add(ball, velocity);
+            if (!previousFuelVelocity.TryGetValue(ball, out Vector3 last)) continue;
+            Vector3 arm = ball.position - chassis.worldCenterOfMass;
+            impulse += ball.mass * Vector3.Cross(arm, velocity - last).y;
+        }
+        (previousFuelVelocity, currentFuelVelocity) = (currentFuelVelocity, previousFuelVelocity);
+        // Keep the correction bounded by available traction. Never override steering.
+        float limit = 95f * Time.fixedDeltaTime;
+        if (Mathf.Abs(impulse) > .0001f) chassis.AddTorque(Vector3.up * Mathf.Clamp(.40f * impulse, -limit, limit), ForceMode.Impulse);
+    }
+
     private void StabilizeFlatGroundPitch()
     {
         // Anti-dive support only on a level four-wheel contact patch, never over bumps or in flight.
@@ -252,7 +313,7 @@ public class MECORobotics : RebuiltRobotBase
         // and 0.95 efficiency to model release. Apply it once after actual roller
         // contact, without teleporting fuel or steering it toward a scoring target.
         int count=Physics.OverlapBoxNonAlloc(transform.TransformPoint(new Vector3(0,.60f,-.18f)),
-            new Vector3(.32f,.05f,.20f),exitContacts,transform.rotation,LayerMask.GetMask("GamePiece1"));
+            new Vector3(.32f,.05f,.20f),exitContacts,transform.rotation,fuelMask);
         for(int i=0;i<count;i++)
         {
             var ball=exitContacts[i].attachedRigidbody;if(!ball)continue;
